@@ -1,4 +1,4 @@
-import { binaryAllowsSync, localBinaryAllowsSync } from "../utils/binaryVersionGate";
+import { binaryAllowsSync } from "../utils/binaryVersionGate";
 import { activePins } from "../utils/pinDecisions";
 import { getPinPolicy, persistAcceptedPins, discoverRemotePins, type DiscoveryResult } from "../utils/pinPolicy";
 import { EXTENSION_PIN_POLICY } from "../utils/extensionPinFeatureFlag";
@@ -494,6 +494,8 @@ export class SCMManager {
         conflicts?: ConflictedFile[];
         /** True when sync was blocked by a pre-condition (e.g., outdated extensions). */
         blocked?: boolean;
+        skippedDueToLock?: boolean;
+        offline?: boolean;
         /**
          * Optional diagnostics to help clients validate remote changes vs merged conflicts.
          */
@@ -510,7 +512,7 @@ export class SCMManager {
         // between the isSyncLocked() check and the actual filesystem lock acquisition
         if (this.isSyncInProgress) {
             this.syncEventEmitter.fire({ status: "skipped", message: "Sync already in progress" });
-            return { hasConflicts: false };
+            return { hasConflicts: false, blocked: true, skippedDueToLock: true };
         }
         this.isSyncInProgress = true;
 
@@ -528,6 +530,8 @@ export class SCMManager {
         hasConflicts: boolean;
         conflicts?: ConflictedFile[];
         blocked?: boolean;
+        skippedDueToLock?: boolean;
+        offline?: boolean;
         allChangedFilePaths?: string[];
         remoteChangedFilePaths?: string[];
         mergeSnapshot?: MergeSnapshot;
@@ -536,6 +540,8 @@ export class SCMManager {
         // Check extension version compatibility with project metadata before syncing
         const canSync = await checkMetadataVersionsForSync(this.context, isManualSync);
         if (!canSync) {
+            this.syncStatusBarItem?.hide();
+            this.syncEventEmitter.fire({ status: "skipped", message: "Sync blocked by project requirements" });
             return { hasConflicts: false, blocked: true };
         }
 
@@ -545,7 +551,7 @@ export class SCMManager {
             vscode.window.showInformationMessage(
                 "Sync already in progress. Please wait for it to finish."
             );
-            return { hasConflicts: false };
+            return { hasConflicts: false, blocked: true, skippedDueToLock: true };
         }
 
         // Fire sync started event (only if lock is free)
@@ -571,6 +577,9 @@ export class SCMManager {
         }, 500);
 
         let syncSucceeded = false;
+        let skipped: string | undefined = "Sync blocked";
+        let icon = "$(circle-slash)";
+        let finalStatus = "";
         try {
             await clearCurrentProjectPins();
             const token = await this.gitLabService.getToken();
@@ -648,7 +657,7 @@ export class SCMManager {
                             const { canSync: canSyncPins, pinnedIds } = EXTENSION_PIN_POLICY.ignoreProjectPins
                                 ? { canSync: true, pinnedIds: new Set<string>() }
                                 : await this.handleRemotePinValidation(remoteMetadata.meta?.pinnedExtensions, isManualSync);
-                            if (!canSyncPins) { return { hasConflicts: false }; }
+                            if (!canSyncPins) { return { hasConflicts: false, blocked: true }; }
                             const required = remoteMetadata.meta?.requiredExtensions;
                             if (required) {
                                 const { codexEditorVersion, frontierAuthVersion } =
@@ -725,40 +734,18 @@ export class SCMManager {
 
             // If sync was skipped due to a lock, inform the user and do not show "Synced"
             if (syncResult.skippedDueToLock) {
-                clearInterval(animationInterval);
-                if (this.syncStatusBarItem) {
-                    this.syncStatusBarItem.text = `$(lock) Sync skipped (another sync in progress)`;
-                    this.syncStatusBarItem.show();
-                    setTimeout(() => {
-                        this.syncStatusBarItem?.hide();
-                    }, 4000);
-                }
+                icon = "$(lock)";
+                skipped = "Sync skipped (another sync in progress)";
                 vscode.window.showWarningMessage(
                     "Sync skipped: another sync is already in progress. If this keeps happening, try restarting the app."
                 );
-                // Fire sync skipped event
-                this.syncEventEmitter.fire({
-                    status: "skipped",
-                    message: "Sync skipped: another sync in progress",
-                });
-                return { hasConflicts: false };
+                return { hasConflicts: false, blocked: true, skippedDueToLock: true };
             }
 
-            // If device was offline, report it instead of showing success
             if (syncResult.offline) {
-                clearInterval(animationInterval);
-                if (this.syncStatusBarItem) {
-                    this.syncStatusBarItem.text = `$(cloud-offline) Sync skipped (offline)`;
-                    this.syncStatusBarItem.show();
-                    setTimeout(() => {
-                        this.syncStatusBarItem?.hide();
-                    }, 4000);
-                }
-                this.syncEventEmitter.fire({
-                    status: "skipped",
-                    message: "Sync skipped: device is offline",
-                });
-                return { hasConflicts: false };
+                icon = "$(cloud-offline)";
+                skipped = "Sync skipped (offline)";
+                return { hasConflicts: false, offline: true, uploadedLfsFiles: syncResult.uploadedLfsFiles };
             }
 
             // If we have conflicts, return them to client. The snapshot must
@@ -766,6 +753,8 @@ export class SCMManager {
             // against these exact commits, and without it the guard can only
             // fall back to whatever HEAD/origin point at when completeMerge starts.
             if (syncResult.hadConflicts && syncResult.conflicts) {
+                skipped = undefined;
+                finalStatus = "$(git-merge) Sync awaiting conflict resolution";
                 return {
                     hasConflicts: true,
                     conflicts: syncResult.conflicts,
@@ -777,9 +766,13 @@ export class SCMManager {
             }
 
             // Everything synced successfully
+            skipped = undefined;
             syncSucceeded = true;
+            finalStatus = "$(cloud) Synced";
             return { hasConflicts: false, uploadedLfsFiles: syncResult.uploadedLfsFiles };
         } catch (error) {
+            skipped = undefined;
+            finalStatus = "$(error) Sync failed";
             console.error("Sync error:", error);
             // Fire sync error event
             this.syncEventEmitter.fire({
@@ -790,11 +783,16 @@ export class SCMManager {
         } finally {
             // Stop animation and update status
             clearInterval(animationInterval);
+            if (skipped) {
+                finalStatus = `${icon} ${skipped}`;
+                this.syncEventEmitter.fire({ status: "skipped", message: skipped });
+            }
             if (this.syncStatusBarItem) {
-                this.syncStatusBarItem.text = `$(cloud) Synced`;
+                this.syncStatusBarItem.text = finalStatus;
+                this.syncStatusBarItem.show();
                 // Hide after a short delay
                 setTimeout(() => {
-                    if (this.syncStatusBarItem) {
+                    if (!this.isSyncInProgress && this.syncStatusBarItem?.text === finalStatus) {
                         this.syncStatusBarItem.hide();
                     }
                 }, 3000);
@@ -867,41 +865,16 @@ export class SCMManager {
                 throw new Error("Please enter a commit message");
             }
 
-            const workspacePath = this.getWorkspacePath();
-
-            if (!await localBinaryAllowsSync(workspacePath, true)) { return; }
-
-            // Get current user info for commit author details
-            const user = await this.gitLabService.getCurrentUser();
-
-            // Clear pins before staging so the uploaded commit includes their removal.
-            await clearCurrentProjectPins();
-            await this.gitService.addAll(workspacePath);
-
-            // Commit
-            await this.gitService.commit(workspacePath, message, {
-                name: user.name || user.username,
-                email: user.email || `${user.username}@users.noreply.gitlab.com`,
-            });
-
-            // Clear the input box
-            this.scmProvider.inputBox.value = "";
-
-            // Push changes
-            const token = await this.gitLabService.getToken();
-            if (!token) {
-                throw new Error("Not logged in. Please sign in first.");
+            const result = await this.syncChanges({ commitMessage: message }, true);
+            if (result.blocked || result.offline) { return; }
+            if (result.hasConflicts) {
+                // SCM submit has no merge UI. End its progress before handing off to project sync.
+                this.syncEventEmitter.fire({ status: "skipped", message: "Sync awaiting conflict resolution" });
+                vscode.window.showWarningMessage("Changes need conflict resolution. Run project sync to resolve them.");
+                return;
             }
 
-            const auth = {
-                username: "oauth2",
-                password: token,
-            };
-
-            await this.gitService.push(workspacePath, auth, {
-                author: { name: user.name || user.username, email: user.email || `${user.username}@users.noreply.gitlab.com` },
-            });
-
+            if (this.scmProvider.inputBox.value === message) { this.scmProvider.inputBox.value = ""; }
             vscode.window.showInformationMessage("Changes uploaded successfully");
         } catch (error) {
             if (error instanceof Error) {

@@ -79,6 +79,8 @@ export interface FrontierAPI {
         hasConflicts: boolean;
         conflicts?: Array<ConflictedFile>;
         offline?: boolean;
+        blocked?: boolean;
+        skippedDueToLock?: boolean;
         allChangedFilePaths?: string[];
         remoteChangedFilePaths?: string[];
         mergeSnapshot?: MergeSnapshot;
@@ -448,6 +450,7 @@ export async function activate(context: vscode.ExtensionContext) {
                 conflicts?: Array<ConflictedFile>;
                 offline?: boolean;
                 blocked?: boolean;
+                skippedDueToLock?: boolean;
             }>,
         completeMerge: async (
             resolvedFiles: ResolvedFile[],
