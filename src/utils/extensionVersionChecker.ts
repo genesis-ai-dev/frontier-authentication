@@ -1,3 +1,4 @@
+import { localBinaryAllowsSync } from "./binaryVersionGate";
 import { activePins } from "./pinDecisions";
 import { getPinPolicy } from "./pinPolicy";
 import { clearCurrentProjectPins } from "./extensionPins";
@@ -486,6 +487,8 @@ export async function checkMetadataVersionsForSync(
     context: vscode.ExtensionContext,
     isManualSync: boolean = false
 ): Promise<boolean> {
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    if (folder && !await localBinaryAllowsSync(folder.uri.fsPath, isManualSync)) { return false; }
     let pinnedIds = new Set<string>();
     const policy = await getPinPolicy();
     if (policy) {

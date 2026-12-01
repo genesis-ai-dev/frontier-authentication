@@ -1,3 +1,5 @@
+import { binaryAllowsSync, clearBinaryUpdateNotice, localBinaryAllowsSync } from "../utils/binaryVersionGate";
+import git from "isomorphic-git";
 import { getPinPolicy, persistAcceptedPins } from "../utils/pinPolicy";
 import { EXTENSION_PIN_POLICY } from "../utils/extensionPinFeatureFlag";
 import { clearProjectPins } from "../utils/extensionPins";
@@ -36,6 +38,20 @@ const LFS_RETRY_BASE_DELAY_MS = 1000;
 const LFS_UPLOAD_BATCH_SIZE = 50;
 /** Max simultaneous PUT uploads within a single batch */
 const LFS_UPLOAD_CONCURRENCY = 10;
+
+async function checkRemoteBinaryFloor(dir: string, head: string): Promise<void> {
+    let blob: Buffer;
+    try {
+        blob = await dugiteGit.readBlobAtRef(dir, head, "metadata.json");
+    } catch (error) {
+        // Distinguish repositories without project metadata from unreadable project files.
+        if (!(await git.listFiles({ fs, dir, ref: head })).includes("metadata.json")) { return; }
+        throw error;
+    }
+    if (!binaryAllowsSync(JSON.parse(blob.toString("utf8").replace(/^\uFEFF/, "")), false)) {
+        throw new Error("Sync paused: update the Codex application to meet the remote project requirement.");
+    }
+}
 
 async function assertSyncHeads(
     dir: string,
@@ -2205,6 +2221,7 @@ export class GitService {
         }
 
         for (let attempt = 0; attempt <= MAX_PUSH_RETRIES; attempt++) {
+            if (!await localBinaryAllowsSync(dir, false)) { throw new Error("Update Codex before pushing this project."); }
             if (options?.author) {
                 await this.commitPinDecisions(dir, options.author);
             }
@@ -2248,6 +2265,7 @@ export class GitService {
                             remoteUrl,
                             retryFetchCtrl,
                         );
+                        await checkRemoteBinaryFloor(dir, await dugiteGit.resolveRef(dir, this.getRemoteRef(currentBranch)));
                         const ffCtrl = new AbortController();
                         await this.withTimeout(
                             dugiteGit.fastForward(dir, currentBranch, auth, ffCtrl.signal),
@@ -2467,6 +2485,9 @@ export class GitService {
                 }
             }
 
+            if (fetchedRemoteHead) { await checkRemoteBinaryFloor(dir, fetchedRemoteHead); }
+            if (!await localBinaryAllowsSync(dir, false)) { throw new Error("Update Codex before syncing this project."); }
+            clearBinaryUpdateNotice();
             let workingState = await this.getWorkingCopyState(dir);
             let remoteEquivalentFiles = new Set<string>();
             if (fetchedRemoteHead && workingState.isDirty) {
@@ -2716,6 +2737,7 @@ export class GitService {
 
                 // Update remoteHead reference after the new fetch
                 remoteHead = await dugiteGit.resolveRef(dir, remoteRef);
+                await checkRemoteBinaryFloor(dir, remoteHead);
                 this.debugLog(
                     "[GitService] Updated remote HEAD after refetch:",
                     remoteHead.substring(0, 8)
@@ -3205,6 +3227,7 @@ export class GitService {
                     `The merge was not completed — no changes have been pushed.`
                 );
             }
+            await checkRemoteBinaryFloor(dir, remoteHead);
             assertMergeSnapshot(expectedSnapshot, { localHead, remoteHead });
 
             if (await clearProjectPins(vscode.Uri.file(dir))) {
