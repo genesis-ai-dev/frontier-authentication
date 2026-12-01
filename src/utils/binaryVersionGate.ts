@@ -3,13 +3,12 @@ import * as fs from "fs";
 import * as path from "path";
 import { compareBinaryVersions } from "./binaryVersion";
 
-const minimum = "1.108.13184";
 let notice: vscode.StatusBarItem | undefined;
 let prompted: string | undefined;
 
 export function binaryAllowsSync(metadata: { meta?: { requiredBinary?: { codexBinary?: string } } }, manual: boolean): boolean {
-    const declared = metadata.meta?.requiredBinary?.codexBinary ?? minimum;
-    const required = (compareBinaryVersions(declared, minimum) ?? 0) < 0 ? minimum : declared;
+    if (metadata.meta?.requiredBinary === undefined) { return true; }
+    const required = metadata.meta.requiredBinary?.codexBinary;
     let installed: string | undefined;
     try {
         const product = JSON.parse(fs.readFileSync(path.join(vscode.env.appRoot, "product.json"), "utf8"));
