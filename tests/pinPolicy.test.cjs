@@ -12,6 +12,7 @@ function loadDecisions() {
 function fixture({
     remotePins = {},
     offline = false,
+    meetsBinaryFloor = true,
     sourceUnavailable = false,
     cachedRemote = false,
     invalid = false,
@@ -92,6 +93,7 @@ function fixture({
         AbortController,
         console,
         require: (id) =>
+            id.includes("binaryVersionGate") ? { binaryAllowsSync: () => meetsBinaryFloor } :
             id.includes("pinDecisions") ? loadDecisions() : id === "vscode"
                 ? host
                 : id.includes("dugiteGit")
@@ -110,6 +112,11 @@ function fixture({
         run: (reconcile = true) => ctx.exports.discoverRemotePins("/project", token, reconcile),
     };
 }
+test("remote binary requirement blocks acceptance of a pin snapshot", async () => {
+    const f = fixture({ meetsBinaryFloor: false });
+    assert.equal((await f.run()).kind, "invalid");
+    assert.equal(f.calls.some(call => call.id?.endsWith("acceptRemotePinSnapshot")), false);
+});
 test("offline discovery never submits an empty snapshot", async () => {
     const f = fixture({ offline: true });
     assert.equal((await f.run()).kind, "unavailable");
@@ -304,7 +311,8 @@ test("timestamp-only unpins do not bypass normal sync version requirements", asy
     let checked;
     const context = { exports: {}, console, Set, activePins: decisions.activePins,
         getPinPolicy: async () => policy,
-        vscode: { commands: { executeCommand: async () => policy } },
+        localBinaryAllowsSync: async () => true,
+        vscode: { workspace: { workspaceFolders: [{ uri: { fsPath: "/project" } }] }, commands: { executeCommand: async () => policy } },
         checkAndUpdateMetadataVersions: async ids => { checked = Array.from(ids); return { canSync: true }; },
         require: () => ({ getSCMManager: () => ({ discoverProjectPins: async () => ({ kind: "unavailable" }) }) }),
     };
