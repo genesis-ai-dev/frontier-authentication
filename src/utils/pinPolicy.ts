@@ -90,7 +90,7 @@ async function discoverRemotePinsInternal(dir: string, token: string | undefined
         }
         const commit = await git.resolveRef(dir, `refs/remotes/origin/${branch}`);
         const metadata = JSON.parse(new TextDecoder().decode(await git.readBlobAtRef(dir, commit, "metadata.json")));
-        if (!binaryAllowsSync(metadata, false)) { return { kind: "invalid", reason: "Update Codex to meet the project's binary requirement." }; }
+        if (!binaryAllowsSync(metadata, false, false)) { return { kind: "invalid", reason: "Update Codex to meet the project's binary requirement." }; }
         if (!metadata || typeof metadata !== "object" || Array.isArray(metadata) || (metadata.meta !== undefined && (!metadata.meta || typeof metadata.meta !== "object" || Array.isArray(metadata.meta)))) {
             throw new Error("Invalid remote metadata");
         }

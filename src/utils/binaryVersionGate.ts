@@ -4,7 +4,7 @@ import * as path from "path";
 import { compareBinaryVersions } from "./binaryVersion";
 
 let notice: vscode.StatusBarItem | undefined;
-let prompted: string | undefined;
+const minimumPinnedBinary = "1.108.13185";
 
 function runningCodexVersion(): string | undefined {
     try {
@@ -14,36 +14,26 @@ function runningCodexVersion(): string | undefined {
     return undefined;
 }
 
-export async function remindAboutBinaryUpdate(context: vscode.ExtensionContext): Promise<void> {
-    const baseline = "1.108.16453";
+export function binaryAllowsSync(metadata: { meta?: { requiredBinary?: { codexBinary?: string }; pinnedExtensions?: unknown } }, manual: boolean, checkPins = true): boolean {
+    const declared = metadata.meta?.requiredBinary;
+    const pins = metadata.meta?.pinnedExtensions;
+    const pinned = checkPins && pins && typeof pins === "object" && Object.values(pins).some(pin =>
+        typeof pin?.version === "string" && pin.version.length > 0 && typeof pin.url === "string" && pin.url.length > 0);
+    if (declared === undefined && !pinned) { return true; }
     const installed = runningCodexVersion();
-    const comparison = compareBinaryVersions(installed, baseline);
-    if (comparison === undefined || comparison > 0) { return; }
-    const key = `frontier.binaryUpdateReminder.${baseline}`;
-    if (context.globalState.get(key) === installed) { return; }
-    await context.globalState.update(key, installed);
-    const action = await vscode.window.showInformationMessage(
-        `You’re running Codex ${installed}. Check for a newer version from the gear menu in the lower left under Check for Updates.`,
-        "Check for Updates"
-    );
-    if (action) { await vscode.commands.executeCommand("update.checkForUpdate"); }
-}
-
-export function binaryAllowsSync(metadata: { meta?: { requiredBinary?: { codexBinary?: string } } }, manual: boolean): boolean {
-    if (metadata.meta?.requiredBinary === undefined) { return true; }
-    const required = metadata.meta.requiredBinary?.codexBinary;
-    const installed = runningCodexVersion();
-    if ((compareBinaryVersions(installed, required) ?? -1) >= 0) {
-        return true;
-    }
-    const message = `Sync paused. This project requires Codex ${required}. Running version: ${installed ?? "unknown"}.`;
+    const belowPinnedMinimum = pinned && (compareBinaryVersions(installed, minimumPinnedBinary) ?? 0) < 0;
+    const required = declared?.codexBinary;
+    const belowDeclared = declared !== undefined && (compareBinaryVersions(installed, required) ?? -1) < 0;
+    if (!belowDeclared && !belowPinnedMinimum) { return true; }
+    const reason = belowDeclared ? `This project requires Codex ${required ?? "(unknown version)"}` :
+        `This project has pinned extensions and needs Codex ${minimumPinnedBinary} or newer`;
+    const message = `Sync paused. ${reason}. Running version: ${installed ?? "unknown"}. Use the lower-left gear menu → Check for Updates.`;
     notice ??= vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
     notice.text = "$(cloud-download) Update Codex";
     notice.tooltip = message;
     notice.command = "update.checkForUpdate";
     notice.show();
-    if (manual && prompted !== message) {
-        prompted = message;
+    if (manual) {
         void vscode.window.showWarningMessage(message, "Check for Updates").then(action => {
             if (action) { return vscode.commands.executeCommand("update.checkForUpdate"); }
         });
@@ -54,7 +44,6 @@ export function binaryAllowsSync(metadata: { meta?: { requiredBinary?: { codexBi
 export function clearBinaryUpdateNotice(): void {
     notice?.dispose();
     notice = undefined;
-    prompted = undefined;
 }
 
 export async function localBinaryAllowsSync(dir: string, manual: boolean): Promise<boolean> {

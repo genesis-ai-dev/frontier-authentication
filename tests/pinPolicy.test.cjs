@@ -312,6 +312,7 @@ test("timestamp-only unpins do not bypass normal sync version requirements", asy
     const context = { exports: {}, console, Set, activePins: decisions.activePins,
         getPinPolicy: async () => policy,
         localBinaryAllowsSync: async () => true,
+        binaryAllowsSync: () => true,
         vscode: { workspace: { workspaceFolders: [{ uri: { fsPath: "/project" } }] }, commands: { executeCommand: async () => policy } },
         checkAndUpdateMetadataVersions: async ids => { checked = Array.from(ids); return { canSync: true }; },
         require: () => ({ getSCMManager: () => ({ discoverProjectPins: async () => ({ kind: "unavailable" }) }) }),
@@ -344,4 +345,36 @@ test("post-fast-forward persistence retains unpins and skips other workspaces", 
     assert.equal(commits, 1);
     await service.commitPinDecisions("/different-project", {});
     assert.equal(writes, 1);
+});
+
+test("manual pinned sync repeats the update action through 13184, allowing 13185 and timestamp-only removals", () => {
+    let version = "1.108.13184";
+    const prompts = [];
+    const host = {
+        env: { appRoot: "/codex" }, StatusBarAlignment: { Left: 1 },
+        window: { createStatusBarItem: () => ({ show() {}, dispose() {} }), showWarningMessage: (...args) => { prompts.push(args); return Promise.resolve(undefined); } },
+    };
+    function loadGateModule(name) {
+        const context = { exports: {}, require: id => {
+            if (id === "vscode") return host;
+            if (id === "fs") return { readFileSync: () => JSON.stringify({ nameShort: "Codex", version }) };
+            if (id === "./binaryVersion") return loadGateModule("binaryVersion");
+            return require(id);
+        }};
+        vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname, "../src/utils/" + name + ".ts"), "utf8"), {
+            compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+        }).outputText, context);
+        return context.exports;
+    }
+    const { binaryAllowsSync } = loadGateModule("binaryVersionGate");
+    const metadata = { meta: { pinnedExtensions: { editor: { version: "0.32.0", url: "https://example.com/editor.vsix" } } } };
+    assert.equal(binaryAllowsSync(metadata, true), false);
+    assert.equal(binaryAllowsSync(metadata, true), false);
+    assert.equal(binaryAllowsSync(metadata, false), false);
+    assert.equal(binaryAllowsSync(metadata, false, false), true);
+    assert.equal(binaryAllowsSync({ meta: { pinnedExtensions: { editor: { timestamp: 20 } } } }, true), true);
+    version = "1.108.13185";
+    assert.equal(binaryAllowsSync(metadata, true), true);
+    assert.equal(prompts.length, 2);
+    assert.equal(prompts[0][1], "Check for Updates");
 });

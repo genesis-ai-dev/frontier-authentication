@@ -1,4 +1,4 @@
-import { localBinaryAllowsSync } from "./binaryVersionGate";
+import { binaryAllowsSync, localBinaryAllowsSync } from "./binaryVersionGate";
 import { activePins } from "./pinDecisions";
 import { getPinPolicy } from "./pinPolicy";
 import { clearCurrentProjectPins } from "./extensionPins";
@@ -498,9 +498,13 @@ export async function checkMetadataVersionsForSync(
             const { getSCMManager } = await import("../commands/scmCommands");
             const discovery = await getSCMManager()?.discoverProjectPins();
             if (discovery && discovery.kind !== "verified") { console.info("[PinPolicy] Keeping accepted state:", discovery); }
-            if (discovery?.kind === "invalid" || discovery?.kind === "not-ready") { return false; }
+            if (discovery?.kind === "invalid" || discovery?.kind === "not-ready") {
+                if (isManualSync) { void vscode.window.showWarningMessage(`Sync paused: ${discovery.reason}`); }
+                return false;
+            }
         }
         const current = await vscode.commands.executeCommand<import("./pinPolicy").PinStatus>("codex.conductor.reconcilePinPolicy");
+        if (current?.mode === "enforce" && !binaryAllowsSync({ meta: { pinnedExtensions: current.remote?.pins ?? current.pins } }, isManualSync)) { return false; }
         if (current?.phase !== "ready") {
             if (isManualSync) { void vscode.window.showWarningMessage(`Sync paused: ${current?.error ?? "project extension recovery is pending"}`); }
             return false;
