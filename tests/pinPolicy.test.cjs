@@ -377,4 +377,7 @@ test("manual pinned sync repeats the update action through 13184, allowing 13185
     assert.equal(binaryAllowsSync(metadata, true), true);
     assert.equal(prompts.length, 2);
     assert.equal(prompts[0][1], "Check for Updates");
+    assert.match(prompts[0][0], /book with a pushpin/);
+    assert.equal(binaryAllowsSync({ meta: { requiredBinary: { codexBinary: "1.108.99999" } } }, true), false);
+    assert.doesNotMatch(prompts[2][0], /pushpin/);
 });
