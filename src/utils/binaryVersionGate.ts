@@ -25,10 +25,8 @@ export function binaryAllowsSync(metadata: { meta?: { requiredBinary?: { codexBi
     const required = declared?.codexBinary;
     const belowDeclared = declared !== undefined && (compareBinaryVersions(installed, required) ?? -1) < 0;
     if (!belowDeclared && !belowPinnedMinimum) { return true; }
-    const reason = belowDeclared ? `This project requires Codex ${required ?? "(unknown version)"}` :
-        `This project has pinned extensions and needs Codex ${minimumPinnedBinary} or newer`;
-    const updateMenu = pinned ? "the lower-left Manage menu (a book with a pushpin when the pinned profile is active)" : "the lower-left gear menu";
-    const message = `Sync paused. ${reason}. Running version: ${installed ?? "unknown"}. Choose Check for Updates from ${updateMenu}.`;
+    const menu = pinned ? "Manage menu (book with a pushpin in a pinned profile)" : "Manage menu (gear icon)";
+    const message = `Sync paused. A newer version of Codex is required. Open the lower-left ${menu} and choose the update action shown.`;
     notice ??= vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
     notice.text = "$(cloud-download) Update Codex";
     notice.tooltip = message;
