@@ -6,14 +6,33 @@ import { compareBinaryVersions } from "./binaryVersion";
 let notice: vscode.StatusBarItem | undefined;
 let prompted: string | undefined;
 
+function runningCodexVersion(): string | undefined {
+    try {
+        const product = JSON.parse(fs.readFileSync(path.join(vscode.env.appRoot, "product.json"), "utf8"));
+        if (product.nameShort === "Codex" && typeof product.version === "string") { return product.version; }
+    } catch { /* A host without Codex product metadata has no known binary version. */ }
+    return undefined;
+}
+
+export async function remindAboutBinaryUpdate(context: vscode.ExtensionContext): Promise<void> {
+    const baseline = "1.108.16453";
+    const installed = runningCodexVersion();
+    const comparison = compareBinaryVersions(installed, baseline);
+    if (comparison === undefined || comparison > 0) { return; }
+    const key = `frontier.binaryUpdateReminder.${baseline}`;
+    if (context.globalState.get(key) === installed) { return; }
+    await context.globalState.update(key, installed);
+    const action = await vscode.window.showInformationMessage(
+        `You’re running Codex ${installed}. Check for a newer version from the gear menu in the lower left under Check for Updates.`,
+        "Check for Updates"
+    );
+    if (action) { await vscode.commands.executeCommand("update.checkForUpdate"); }
+}
+
 export function binaryAllowsSync(metadata: { meta?: { requiredBinary?: { codexBinary?: string } } }, manual: boolean): boolean {
     if (metadata.meta?.requiredBinary === undefined) { return true; }
     const required = metadata.meta.requiredBinary?.codexBinary;
-    let installed: string | undefined;
-    try {
-        const product = JSON.parse(fs.readFileSync(path.join(vscode.env.appRoot, "product.json"), "utf8"));
-        if (product.nameShort === "Codex") { installed = product.version; }
-    } catch { /* Unknown host builds cannot satisfy a binary requirement. */ }
+    const installed = runningCodexVersion();
     if ((compareBinaryVersions(installed, required) ?? -1) >= 0) {
         return true;
     }
