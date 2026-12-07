@@ -1,3 +1,8 @@
+import { binaryAllowsSync, clearBinaryUpdateNotice, localBinaryAllowsSync } from "../utils/binaryVersionGate";
+import git from "isomorphic-git";
+import { getPinPolicy, persistAcceptedPins } from "../utils/pinPolicy";
+import { EXTENSION_PIN_POLICY } from "../utils/extensionPinFeatureFlag";
+import { clearProjectPins } from "../utils/extensionPins";
 import * as dugiteGit from "./dugiteGit";
 import { analyzeConflicts } from "./conflictAnalysis";
 import {
@@ -33,6 +38,20 @@ const LFS_RETRY_BASE_DELAY_MS = 1000;
 const LFS_UPLOAD_BATCH_SIZE = 50;
 /** Max simultaneous PUT uploads within a single batch */
 const LFS_UPLOAD_CONCURRENCY = 10;
+
+async function checkRemoteBinaryFloor(dir: string, head: string): Promise<void> {
+    let blob: Buffer;
+    try {
+        blob = await dugiteGit.readBlobAtRef(dir, head, "metadata.json");
+    } catch (error) {
+        // Distinguish repositories without project metadata from unreadable project files.
+        if (!(await git.listFiles({ fs, dir, ref: head })).includes("metadata.json")) { return; }
+        throw error;
+    }
+    if (!binaryAllowsSync(JSON.parse(blob.toString("utf8").replace(/^\uFEFF/, "")), false)) {
+        throw new Error("Sync paused: update the Codex application to meet the remote project requirement.");
+    }
+}
 
 async function assertSyncHeads(
     dir: string,
@@ -2134,6 +2153,36 @@ export class GitService {
         );
     }
 
+    /** Reconcile pin decisions after fast-forwards and retries before publishing them. */
+    private async commitPinDecisions(dir: string, author: { name: string; email: string }): Promise<void> {
+        if (!EXTENSION_PIN_POLICY.ignoreProjectPins) {
+            const policy = await getPinPolicy();
+            if (!policy?.remote || policy.workspace !== vscode.Uri.file(dir).toString()) { return; }
+            await persistAcceptedPins(dir, policy.generation);
+        } else {
+            await clearProjectPins(vscode.Uri.file(dir));
+        }
+        const status = await dugiteGit.statusMatrix(dir);
+        const metadataStatus = status.find(([file]) => file === "metadata.json");
+        if (!metadataStatus || metadataStatus[1] === 0 || metadataStatus[2] === 0) { return; }
+        // Another queued editor write may already have removed the pins on disk.
+        // Decide from committed metadata, not from whether this call changed disk.
+        const committed: { meta?: { pinnedExtensions?: unknown } } = JSON.parse(
+            new TextDecoder().decode(await dugiteGit.readBlobAtRef(dir, "HEAD", "metadata.json"))
+        );
+        const pins = committed.meta?.pinnedExtensions;
+        const disk = JSON.parse(await fs.promises.readFile(path.join(dir, "metadata.json"), "utf8"));
+        if (JSON.stringify(pins ?? {}) === JSON.stringify(disk.meta?.pinnedExtensions ?? {})) { return; }
+        if (status.some(([file, head, , staged]) => file !== "metadata.json" && head !== staged)) {
+            throw new Error("Cannot commit pin removal while unrelated files are staged");
+        }
+        await dugiteGit.add(dir, "metadata.json");
+        const metadata = (await dugiteGit.statusMatrix(dir)).find(([file]) => file === "metadata.json");
+        if (metadata && metadata[1] !== metadata[3]) {
+            await this.commit(dir, "Reconcile extension pin decisions", author);
+        }
+    }
+
     /**
      * Safe push operation with timeout, abort-on-timeout, and automatic
      * retry on non-fast-forward rejection (fetch + fast-forward + push).
@@ -2141,7 +2190,7 @@ export class GitService {
     private async safePush(
         dir: string,
         auth: { username: string; password: string; },
-        options?: { ref?: string; timeoutMs?: number; }
+        options?: { ref?: string; timeoutMs?: number; author?: { name: string; email: string }; }
     ): Promise<void> {
         const { ref, timeoutMs = 10 * 60 * 1000 } = options || {};
         const MAX_PUSH_RETRIES = 2;
@@ -2172,6 +2221,10 @@ export class GitService {
         }
 
         for (let attempt = 0; attempt <= MAX_PUSH_RETRIES; attempt++) {
+            if (!await localBinaryAllowsSync(dir, false)) { throw new Error("Update Codex before pushing this project."); }
+            if (options?.author) {
+                await this.commitPinDecisions(dir, options.author);
+            }
             const pushController = new AbortController();
             const pushOperation = dugiteGit.push(dir, auth, {
                 ...(ref && { ref }),
@@ -2212,6 +2265,7 @@ export class GitService {
                             remoteUrl,
                             retryFetchCtrl,
                         );
+                        await checkRemoteBinaryFloor(dir, await dugiteGit.resolveRef(dir, this.getRemoteRef(currentBranch)));
                         const ffCtrl = new AbortController();
                         await this.withTimeout(
                             dugiteGit.fastForward(dir, currentBranch, auth, ffCtrl.signal),
@@ -2332,6 +2386,7 @@ export class GitService {
         let uploadedLfsFiles: string[] = [];
 
         try {
+            await clearProjectPins(vscode.Uri.file(dir));
             const currentBranch = await dugiteGit.currentBranch(dir);
             if (!currentBranch) {
                 throw new Error("Not on any branch");
@@ -2430,6 +2485,9 @@ export class GitService {
                 }
             }
 
+            if (fetchedRemoteHead) { await checkRemoteBinaryFloor(dir, fetchedRemoteHead); }
+            if (!await localBinaryAllowsSync(dir, false)) { throw new Error("Update Codex before syncing this project."); }
+            clearBinaryUpdateNotice();
             let workingState = await this.getWorkingCopyState(dir);
             let remoteEquivalentFiles = new Set<string>();
             if (fetchedRemoteHead && workingState.isDirty) {
@@ -2505,7 +2563,7 @@ export class GitService {
             let remoteHead = fetchedRemoteHead;
             if (!remoteHead) {
                 this.debugLog("Remote branch doesn't exist, pushing our changes");
-                await this.safePush(dir, auth);
+                await this.safePush(dir, auth, { author });
                 return { hadConflicts: false, uploadedLfsFiles };
             }
 
@@ -2578,6 +2636,7 @@ export class GitService {
             }
 
             // 7. Try fast-forward first (simplest case)
+            let fastForwarded = false;
             try {
                 console.log(
                     `[GitService] 🔀 Attempting fast-forward merge (${localHead.substring(0, 8)}..${remoteHead.substring(0, 8)})`
@@ -2603,6 +2662,7 @@ export class GitService {
                     ffController,
                 );
 
+                fastForwarded = true;
                 console.log("[GitService] ✓ Fast-forward merge completed successfully");
                 if (this.progressCallback) {
                     this.progressCallback("merging", 1, 1, "Merge complete");
@@ -2610,7 +2670,7 @@ export class GitService {
 
                 // Fast-forward worked, push any local changes
                 this.debugLog("[GitService] Fast-forward successful, pushing any local changes");
-                await this.safePush(dir, auth);
+                await this.safePush(dir, auth, { author });
 
                 // After integrating remote changes, reconcile pointers/files
                 try {
@@ -2624,6 +2684,9 @@ export class GitService {
 
                 return { hadConflicts: false, uploadedLfsFiles };
             } catch (err) {
+                // Cleanup/push failures after HEAD moved must not fall through
+                // to conflict analysis using the old HEAD snapshot.
+                if (fastForwarded) { throw err; }
                 this.debugLog("[GitService] Fast-forward failed, analyzing conflicts:", {
                     error: err instanceof Error ? err.message : String(err),
                     localHead: localHead.substring(0, 8),
@@ -2674,6 +2737,7 @@ export class GitService {
 
                 // Update remoteHead reference after the new fetch
                 remoteHead = await dugiteGit.resolveRef(dir, remoteRef);
+                await checkRemoteBinaryFloor(dir, remoteHead);
                 this.debugLog(
                     "[GitService] Updated remote HEAD after refetch:",
                     remoteHead.substring(0, 8)
@@ -3163,7 +3227,12 @@ export class GitService {
                     `The merge was not completed — no changes have been pushed.`
                 );
             }
+            await checkRemoteBinaryFloor(dir, remoteHead);
             assertMergeSnapshot(expectedSnapshot, { localHead, remoteHead });
+
+            if (await clearProjectPins(vscode.Uri.file(dir))) {
+                await dugiteGit.add(dir, "metadata.json");
+            }
 
             // Stage the resolved files based on their resolution type (LFS-aware).
             // Every resolved file MUST be staged successfully — if any fail, the
@@ -3245,7 +3314,7 @@ export class GitService {
             this.debugLog("Pushing merge commit");
             try {
                 // Try normal push first
-                await this.safePush(dir, auth, { ref: currentBranch });
+                await this.safePush(dir, auth, { ref: currentBranch, author });
                 this.debugLog("Successfully pushed merge commit");
 
                 // After successful merge and push, check for newly created files that might be LFS pointers
@@ -4122,7 +4191,7 @@ export class GitService {
     async push(
         dir: string,
         auth: { username: string; password: string; },
-        options?: {}
+        options?: { author?: { name: string; email: string } }
     ): Promise<void> {
         await this.safePush(dir, auth, options);
     }

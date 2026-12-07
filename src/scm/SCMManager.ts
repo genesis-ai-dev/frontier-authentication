@@ -1,3 +1,8 @@
+import { binaryAllowsSync } from "../utils/binaryVersionGate";
+import { activePins } from "../utils/pinDecisions";
+import { getPinPolicy, persistAcceptedPins, discoverRemotePins, type DiscoveryResult } from "../utils/pinPolicy";
+import { EXTENSION_PIN_POLICY } from "../utils/extensionPinFeatureFlag";
+import { clearCurrentProjectPins } from "../utils/extensionPins";
 import * as vscode from "vscode";
 import * as path from "path";
 import * as fs from "fs";
@@ -118,9 +123,7 @@ export class SCMManager {
             )
         );
 
-        // Push pin update command (admin-only). The Conductor's admin intent
-        // (adminPinnedExtensions) ensures getPinMismatches() returns empty when
-        // the running version matches the admin's intended pin, so sync proceeds.
+        // Keep the existing binary command compatible; negotiated ignore mode removes pins.
         this.context.subscriptions.push(
             vscode.commands.registerCommand(
                 "frontier.pushPinUpdate",
@@ -367,6 +370,16 @@ export class SCMManager {
 
     private async openWorkspace(workspacePath: string): Promise<void> {
         const uri = vscode.Uri.file(workspacePath);
+        await getPinPolicy();
+        if (EXTENSION_PIN_POLICY.ignoreProjectPins) {
+            // Fail closed when an older editor cannot save pins before opening.
+            const commands = await vscode.commands.getCommands(true);
+            if (!commands.includes("codex.openProjectFolder")) {
+                throw new Error("Update Codex Editor and reload before opening this project. The editor must clear pins and select Default first.");
+            }
+            await vscode.commands.executeCommand("codex.openProjectFolder", uri.toString());
+            return;
+        }
         await vscode.commands.executeCommand("vscode.openFolder", uri);
     }
 
@@ -429,10 +442,21 @@ export class SCMManager {
         });
     }
 
+    private pinDiscovery: Promise<DiscoveryResult> | undefined;
+    async discoverProjectPins(): Promise<DiscoveryResult> {
+        if (this.pinDiscovery) { return this.pinDiscovery; }
+        this.pinDiscovery = (async () => discoverRemotePins(this.getWorkspacePath(), () => this.gitLabService.getToken()))();
+        try { return await this.pinDiscovery; } finally { this.pinDiscovery = undefined; }
+    }
+
     private async handleRemotePinValidation(
         remotePins: Record<string, { version: string; url: string }> | undefined,
         isManualSync: boolean
     ): Promise<{ canSync: boolean; pinnedIds: Set<string> }> {
+        const policy = await getPinPolicy();
+        if (policy) {
+            return { canSync: policy.phase === "ready", pinnedIds: new Set(Object.keys(activePins(policy.pins))) };
+        }
         // Delegate to the Conductor (handles Admin Intent > Remote > Local priority).
         // setRemotePins fires before aborting so the Conductor can start downloading.
         try {
@@ -470,6 +494,8 @@ export class SCMManager {
         conflicts?: ConflictedFile[];
         /** True when sync was blocked by a pre-condition (e.g., outdated extensions). */
         blocked?: boolean;
+        skippedDueToLock?: boolean;
+        offline?: boolean;
         /**
          * Optional diagnostics to help clients validate remote changes vs merged conflicts.
          */
@@ -486,7 +512,7 @@ export class SCMManager {
         // between the isSyncLocked() check and the actual filesystem lock acquisition
         if (this.isSyncInProgress) {
             this.syncEventEmitter.fire({ status: "skipped", message: "Sync already in progress" });
-            return { hasConflicts: false };
+            return { hasConflicts: false, blocked: true, skippedDueToLock: true };
         }
         this.isSyncInProgress = true;
 
@@ -504,6 +530,8 @@ export class SCMManager {
         hasConflicts: boolean;
         conflicts?: ConflictedFile[];
         blocked?: boolean;
+        skippedDueToLock?: boolean;
+        offline?: boolean;
         allChangedFilePaths?: string[];
         remoteChangedFilePaths?: string[];
         mergeSnapshot?: MergeSnapshot;
@@ -512,6 +540,8 @@ export class SCMManager {
         // Check extension version compatibility with project metadata before syncing
         const canSync = await checkMetadataVersionsForSync(this.context, isManualSync);
         if (!canSync) {
+            this.syncStatusBarItem?.hide();
+            this.syncEventEmitter.fire({ status: "skipped", message: "Sync blocked by project requirements" });
             return { hasConflicts: false, blocked: true };
         }
 
@@ -521,7 +551,7 @@ export class SCMManager {
             vscode.window.showInformationMessage(
                 "Sync already in progress. Please wait for it to finish."
             );
-            return { hasConflicts: false };
+            return { hasConflicts: false, blocked: true, skippedDueToLock: true };
         }
 
         // Fire sync started event (only if lock is free)
@@ -547,7 +577,11 @@ export class SCMManager {
         }, 500);
 
         let syncSucceeded = false;
+        let skipped: string | undefined = "Sync blocked";
+        let icon = "$(circle-slash)";
+        let finalStatus = "";
         try {
+            await clearCurrentProjectPins();
             const token = await this.gitLabService.getToken();
             if (!token) {
                 throw new Error("Not logged in. Please sign in first.");
@@ -571,7 +605,12 @@ export class SCMManager {
 
             // Fetch and check remote metadata.json requirements without merging
             try {
-                // Fetch latest remote refs
+                // Ticket belongs to this fetch; slower earlier requests cannot overwrite it.
+                const coordinated = await getPinPolicy();
+                const pinBranch = await dugiteGit.currentBranch(workspacePath);
+                const pinOrigin = (await dugiteGit.listRemotes(workspacePath)).find(remote => remote.remote === "origin")?.url;
+                const pinTicket = coordinated && pinBranch && pinOrigin
+                    ? await vscode.commands.executeCommand<{ session: string; request: number }>("codex.conductor.beginRemotePinCheck", { origin: pinOrigin, branch: pinBranch }) : undefined;
                 await dugiteGit.fetchOrigin(workspacePath, auth);
 
                 const currentBranch = await dugiteGit.currentBranch(workspacePath);
@@ -594,6 +633,7 @@ export class SCMManager {
                             const text = new TextDecoder().decode(blob);
                             const remoteMetadata = JSON.parse(text) as {
                                 meta?: {
+                                    requiredBinary?: { codexBinary?: string };
                                     requiredExtensions?: {
                                         codexEditor?: string;
                                         frontierAuthentication?: string;
@@ -602,15 +642,22 @@ export class SCMManager {
                                 };
                             };
 
-                            // Write remote pins to workspaceState, then ask the Conductor
-                            // for effective pins (which now include the just-fetched remote pins).
-                            const remotePins = remoteMetadata.meta?.pinnedExtensions;
-                            const { canSync: canSyncPins, pinnedIds } =
-                                await this.handleRemotePinValidation(remotePins, isManualSync);
-                            if (!canSyncPins) {
-                                return { hasConflicts: false };
+                            if (!binaryAllowsSync(remoteMetadata, isManualSync)) { return { hasConflicts: false, blocked: true }; }
+                            if (pinTicket) {
+                                if (currentBranch !== pinBranch || (await dugiteGit.listRemotes(workspacePath)).find(remote => remote.remote === "origin")?.url !== pinOrigin) { return { hasConflicts: false, blocked: true }; }
+                                if (!remoteMetadata || typeof remoteMetadata !== "object" || Array.isArray(remoteMetadata) || (remoteMetadata.meta !== undefined && (!remoteMetadata.meta || typeof remoteMetadata.meta !== "object" || Array.isArray(remoteMetadata.meta)))) { throw new Error("Invalid remote metadata"); }
+                                const accepted = await vscode.commands.executeCommand<{ accepted: boolean; phase: string; generation: number; pendingIntent?: boolean }>("codex.conductor.acceptRemotePinSnapshot", {
+                                    ...pinTicket, snapshot: { origin: pinOrigin, branch: currentBranch, commit: remoteHead, pins: (remoteMetadata.meta?.pinnedExtensions === undefined ? {} : remoteMetadata.meta.pinnedExtensions) }
+                                });
+                                if (!accepted?.accepted) { return { hasConflicts: false, blocked: true }; }
+                                await persistAcceptedPins(workspacePath, accepted.generation);
+                                const settled = await vscode.commands.executeCommand<{ phase: string }>("codex.conductor.reconcilePinPolicy");
+                                if (settled?.phase !== "ready") { return { hasConflicts: false, blocked: true }; }
                             }
-
+                            const { canSync: canSyncPins, pinnedIds } = EXTENSION_PIN_POLICY.ignoreProjectPins
+                                ? { canSync: true, pinnedIds: new Set<string>() }
+                                : await this.handleRemotePinValidation(remoteMetadata.meta?.pinnedExtensions, isManualSync);
+                            if (!canSyncPins) { return { hasConflicts: false, blocked: true }; }
                             const required = remoteMetadata.meta?.requiredExtensions;
                             if (required) {
                                 const { codexEditorVersion, frontierAuthVersion } =
@@ -657,7 +704,9 @@ export class SCMManager {
                                 }
                             }
                         } catch (readErr) {
-                            // No metadata.json on remote or parse failure; proceed
+                            // Malformed/unreadable policy is not permission to merge an unverified state.
+                            if (coordinated) { return { hasConflicts: false, blocked: true }; }
+                            // Legacy host: preserve existing behavior.
                         }
                     }
                 }
@@ -685,40 +734,18 @@ export class SCMManager {
 
             // If sync was skipped due to a lock, inform the user and do not show "Synced"
             if (syncResult.skippedDueToLock) {
-                clearInterval(animationInterval);
-                if (this.syncStatusBarItem) {
-                    this.syncStatusBarItem.text = `$(lock) Sync skipped (another sync in progress)`;
-                    this.syncStatusBarItem.show();
-                    setTimeout(() => {
-                        this.syncStatusBarItem?.hide();
-                    }, 4000);
-                }
+                icon = "$(lock)";
+                skipped = "Sync skipped (another sync in progress)";
                 vscode.window.showWarningMessage(
                     "Sync skipped: another sync is already in progress. If this keeps happening, try restarting the app."
                 );
-                // Fire sync skipped event
-                this.syncEventEmitter.fire({
-                    status: "skipped",
-                    message: "Sync skipped: another sync in progress",
-                });
-                return { hasConflicts: false };
+                return { hasConflicts: false, blocked: true, skippedDueToLock: true };
             }
 
-            // If device was offline, report it instead of showing success
             if (syncResult.offline) {
-                clearInterval(animationInterval);
-                if (this.syncStatusBarItem) {
-                    this.syncStatusBarItem.text = `$(cloud-offline) Sync skipped (offline)`;
-                    this.syncStatusBarItem.show();
-                    setTimeout(() => {
-                        this.syncStatusBarItem?.hide();
-                    }, 4000);
-                }
-                this.syncEventEmitter.fire({
-                    status: "skipped",
-                    message: "Sync skipped: device is offline",
-                });
-                return { hasConflicts: false };
+                icon = "$(cloud-offline)";
+                skipped = "Sync skipped (offline)";
+                return { hasConflicts: false, offline: true, uploadedLfsFiles: syncResult.uploadedLfsFiles };
             }
 
             // If we have conflicts, return them to client. The snapshot must
@@ -726,6 +753,8 @@ export class SCMManager {
             // against these exact commits, and without it the guard can only
             // fall back to whatever HEAD/origin point at when completeMerge starts.
             if (syncResult.hadConflicts && syncResult.conflicts) {
+                skipped = undefined;
+                finalStatus = "$(git-merge) Sync awaiting conflict resolution";
                 return {
                     hasConflicts: true,
                     conflicts: syncResult.conflicts,
@@ -737,9 +766,13 @@ export class SCMManager {
             }
 
             // Everything synced successfully
+            skipped = undefined;
             syncSucceeded = true;
+            finalStatus = "$(cloud) Synced";
             return { hasConflicts: false, uploadedLfsFiles: syncResult.uploadedLfsFiles };
         } catch (error) {
+            skipped = undefined;
+            finalStatus = "$(error) Sync failed";
             console.error("Sync error:", error);
             // Fire sync error event
             this.syncEventEmitter.fire({
@@ -750,37 +783,48 @@ export class SCMManager {
         } finally {
             // Stop animation and update status
             clearInterval(animationInterval);
+            if (skipped) {
+                finalStatus = `${icon} ${skipped}`;
+                this.syncEventEmitter.fire({ status: "skipped", message: skipped });
+            }
             if (this.syncStatusBarItem) {
-                this.syncStatusBarItem.text = `$(cloud) Synced`;
+                this.syncStatusBarItem.text = finalStatus;
+                this.syncStatusBarItem.show();
                 // Hide after a short delay
                 setTimeout(() => {
-                    if (this.syncStatusBarItem) {
+                    if (!this.isSyncInProgress && this.syncStatusBarItem?.text === finalStatus) {
                         this.syncStatusBarItem.hide();
                     }
                 }, 3000);
             }
             // Fire sync completed event only if sync succeeded
             if (syncSucceeded) {
+                await clearCurrentProjectPins();
                 this.syncEventEmitter.fire({
                     status: "completed",
                     message: "Synchronization complete",
                 });
+                if (!EXTENSION_PIN_POLICY.ignoreProjectPins) {
+                    // After a successful sync (fetch -> merge -> push), the local and remote
+                    // states are converged. We refresh remotePinnedExtensions storage to match
+                    // what we just pushed, ensuring the Conductor sees the latest pins on next reload.
+                    try {
+                        const convergedPins = await readLocalPinnedExtensions();
+                        await vscode.commands.executeCommand("codex.conductor.setRemotePins", convergedPins);
+                    } catch (e) {
+                        console.error("[SCMManager] Failed to refresh remote pins after sync:", e);
+                    }
 
-                // After a successful sync (fetch -> merge -> push), the local and remote
-                // states are converged. We refresh remotePinnedExtensions storage to match
-                // what we just pushed, ensuring the Conductor sees the latest pins on next reload.
-                try {
-                    const convergedPins = await readLocalPinnedExtensions();
-                    await vscode.commands.executeCommand("codex.conductor.setRemotePins", convergedPins);
-                } catch (e) {
-                    console.error("[SCMManager] Failed to refresh remote pins after sync:", e);
+                    // Clear the admin intent (override) since the change is now authoritative on the remote.
+                    try {
+                        if (await getPinPolicy()) {
+                            // Only clear intent after observing the successful publication on the remote.
+                            const confirmed = await this.discoverProjectPins();
+                            if (confirmed.kind === "verified") { await vscode.commands.executeCommand("codex.conductor.clearAdminPinIntent"); }
+                        } else { await vscode.commands.executeCommand("codex.conductor.clearAdminPinIntent"); }
+                        await vscode.commands.executeCommand("codex.conductor.setSyncCompletedAt", Date.now());
+                    } catch {}
                 }
-
-                // Clear the admin intent (override) since the change is now authoritative on the remote.
-                try {
-                    await vscode.commands.executeCommand("codex.conductor.clearAdminPinIntent");
-                    await vscode.commands.executeCommand("codex.conductor.setSyncCompletedAt", Date.now());
-                } catch {}
             }
         }
     }
@@ -821,36 +865,16 @@ export class SCMManager {
                 throw new Error("Please enter a commit message");
             }
 
-            const workspacePath = this.getWorkspacePath();
-
-            // Get current user info for commit author details
-            const user = await this.gitLabService.getCurrentUser();
-
-            // Add all changes
-            await this.gitService.addAll(workspacePath);
-
-            // Commit
-            await this.gitService.commit(workspacePath, message, {
-                name: user.name || user.username,
-                email: user.email || `${user.username}@users.noreply.gitlab.com`,
-            });
-
-            // Clear the input box
-            this.scmProvider.inputBox.value = "";
-
-            // Push changes
-            const token = await this.gitLabService.getToken();
-            if (!token) {
-                throw new Error("Not logged in. Please sign in first.");
+            const result = await this.syncChanges({ commitMessage: message }, true);
+            if (result.blocked || result.offline) { return; }
+            if (result.hasConflicts) {
+                // SCM submit has no merge UI. End its progress before handing off to project sync.
+                this.syncEventEmitter.fire({ status: "skipped", message: "Sync awaiting conflict resolution" });
+                vscode.window.showWarningMessage("Changes need conflict resolution. Run project sync to resolve them.");
+                return;
             }
 
-            const auth = {
-                username: "oauth2",
-                password: token,
-            };
-
-            await this.gitService.push(workspacePath, auth);
-
+            if (this.scmProvider.inputBox.value === message) { this.scmProvider.inputBox.value = ""; }
             vscode.window.showInformationMessage("Changes uploaded successfully");
         } catch (error) {
             if (error instanceof Error) {
@@ -1104,5 +1128,6 @@ export class SCMManager {
             workspacePath = this.getWorkspacePath();
         }
         await this.gitService.completeMerge(workspacePath, auth, author, resolvedFiles, snapshot);
+        await clearCurrentProjectPins();
     }
 }

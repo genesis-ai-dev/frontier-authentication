@@ -145,6 +145,59 @@ suite("SCMManager Core Operations", () => {
         }
     }
 
+    test("offline and locked attempts keep their result and never announce Synced", async () => {
+        const events: string[] = [];
+        const listener = scmManager.onSyncStatusChange(event => events.push(event.status));
+        try {
+            const offline = await syncWithStubbedGitService({ hadConflicts: false, offline: true });
+            assert.strictEqual(offline.offline, true);
+            assert.match(scmManager["syncStatusBarItem"]!.text, /offline/);
+            const locked = await syncWithStubbedGitService({ hadConflicts: false, skippedDueToLock: true });
+            assert.strictEqual(locked.blocked, true);
+            assert.strictEqual(locked.skippedDueToLock, true);
+            assert.match(scmManager["syncStatusBarItem"]!.text, /skipped/);
+            assert.deepStrictEqual(events, ["started", "skipped", "started", "skipped"]);
+        } finally { listener.dispose(); }
+    });
+
+    test("a refused project requirement skips SCM submit before Git runs", async () => {
+        const originalCheck = versionChecker.checkMetadataVersionsForSync;
+        const events: string[] = [];
+        const listener = scmManager.onSyncStatusChange(event => events.push(event.status));
+        const manualChecks: boolean[] = [];
+        (versionChecker as typeof versionChecker).checkMetadataVersionsForSync = async (_context, manual = false) => {
+            manualChecks.push(manual);
+            return false;
+        };
+        try {
+            scmManager["scmProvider"].inputBox.value = "Keep pending";
+            await scmManager["commitChanges"]();
+            assert.deepStrictEqual(manualChecks, [true]);
+            assert.deepStrictEqual(events, ["skipped"]);
+            assert.strictEqual(scmManager["scmProvider"].inputBox.value, "Keep pending");
+        } finally {
+            (versionChecker as typeof versionChecker).checkMetadataVersionsForSync = originalCheck;
+            listener.dispose();
+        }
+    });
+
+    test("SCM submit uses manual Sync with the draft message and preserves it when blocked", async () => {
+        const box = scmManager["scmProvider"].inputBox;
+        box.value = "Keep my draft";
+        let blocked = true;
+        const attempts: unknown[] = [];
+        scmManager.syncChanges = async (options, manual) => {
+            attempts.push([options, manual]);
+            return { hasConflicts: false, blocked };
+        };
+        await scmManager["commitChanges"]();
+        assert.strictEqual(box.value, "Keep my draft");
+        blocked = false;
+        await scmManager["commitChanges"]();
+        assert.strictEqual(box.value, "");
+        assert.deepStrictEqual(attempts, Array(2).fill([{ commitMessage: "Keep my draft" }, true]));
+    });
+
     test("syncChanges forwards the merge snapshot and uploaded LFS files with the conflict list", async () => {
         // Codex hands mergeSnapshot back to completeMerge so the merge is
         // verified against the exact commits the conflicts were computed from.
