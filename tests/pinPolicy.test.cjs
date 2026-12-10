@@ -93,7 +93,7 @@ function fixture({
         AbortController,
         console,
         require: (id) =>
-            id.includes("binaryVersionGate") ? { binaryAllowsSync: () => meetsBinaryFloor } :
+            id.includes("binaryVersionGate") ? { declaredBinaryProblem: () => meetsBinaryFloor ? undefined : "A newer version of Codex is required." } :
             id.includes("pinDecisions") ? loadDecisions() : id === "vscode"
                 ? host
                 : id.includes("dugiteGit")
@@ -347,7 +347,7 @@ test("post-fast-forward persistence retains unpins and skips other workspaces", 
     assert.equal(writes, 1);
 });
 
-test("manual pinned sync repeats the update action through 13184, allowing 13185 and timestamp-only removals", () => {
+test("manual pinned sync repeats the update action through 13184, allowing 13185 and timestamp-only removals", async () => {
     let version = "1.108.13184";
     const prompts = [];
     const host = {
@@ -366,7 +366,7 @@ test("manual pinned sync repeats the update action through 13184, allowing 13185
         }).outputText, context);
         return context.exports;
     }
-    const { binaryAllowsSync } = loadGateModule("binaryVersionGate");
+    const { binaryAllowsSync, declaredBinaryProblem, showBinaryRecoveryNotice } = loadGateModule("binaryVersionGate");
     const metadata = { meta: { pinnedExtensions: { editor: { version: "0.32.0", url: "https://example.com/editor.vsix" } } } };
     assert.equal(binaryAllowsSync(metadata, true), false);
     assert.equal(binaryAllowsSync(metadata, true), false);
@@ -382,4 +382,21 @@ test("manual pinned sync repeats the update action through 13184, allowing 13185
     assert.match(prompts[0][0], /book with a pushpin/);
     assert.equal(binaryAllowsSync({ meta: { requiredBinary: { codexBinary: "1.108.99999" } } }, true), false);
     assert.doesNotMatch(prompts[2][0], /pushpin|1\.108\./);
+    const actions = [];
+    host.commands = { executeCommand: id => actions.push(id) };
+    host.window.showWarningMessage = (...args) => { prompts.push(args); return Promise.resolve(args[1]); };
+    async function checkRecovery(required, expected, action) {
+        const problem = declaredBinaryProblem({ meta: { requiredBinary: { codexBinary: required } } });
+        assert.equal(showBinaryRecoveryNotice("Discovery: Error: " + problem), true);
+        await Promise.resolve();
+        assert.match(prompts.at(-1)[0], expected);
+        assert.equal(prompts.at(-1)[1], action);
+    }
+    await checkRecovery("1.108.18127", /newer version/, "Check for Updates");
+    await checkRecovery("invalid", /required Codex version from project metadata/);
+    version = undefined;
+    await checkRecovery("1.108.18127", /running Codex app version/);
+    await checkRecovery(undefined, /running Codex app version or the required version/);
+    assert.deepEqual(actions, ["update.checkForUpdate"]);
+    assert.equal(showBinaryRecoveryNotice("Discovery: Error: unrelated"), false);
 });

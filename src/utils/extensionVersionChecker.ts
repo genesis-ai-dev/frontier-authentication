@@ -1,4 +1,4 @@
-import { binaryAllowsSync, localBinaryAllowsSync } from "./binaryVersionGate";
+import { binaryAllowsSync, localBinaryAllowsSync, showBinaryRecoveryNotice } from "./binaryVersionGate";
 import { activePins } from "./pinDecisions";
 import { getPinPolicy } from "./pinPolicy";
 import { clearCurrentProjectPins } from "./extensionPins";
@@ -499,7 +499,7 @@ export async function checkMetadataVersionsForSync(
             const discovery = await getSCMManager()?.discoverProjectPins();
             if (discovery && discovery.kind !== "verified") { console.info("[PinPolicy] Keeping accepted state:", discovery); }
             if (discovery?.kind === "invalid" || discovery?.kind === "not-ready") {
-                if (isManualSync) { void vscode.window.showWarningMessage(`Sync paused: ${discovery.reason}`); }
+                if (isManualSync && !showBinaryRecoveryNotice(discovery.reason)) { void vscode.window.showWarningMessage(`Sync paused: ${discovery.reason}`); }
                 return false;
             }
         }
