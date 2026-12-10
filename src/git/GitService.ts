@@ -1,4 +1,4 @@
-import { binaryAllowsSync, clearBinaryUpdateNotice, localBinaryAllowsSync } from "../utils/binaryVersionGate";
+import { readLocalBinaryMetadata, binaryAllowsSync, clearBinaryUpdateNotice, localBinaryAllowsSync } from "../utils/binaryVersionGate";
 import git from "isomorphic-git";
 import { getPinPolicy, persistAcceptedPins } from "../utils/pinPolicy";
 import { EXTENSION_PIN_POLICY } from "../utils/extensionPinFeatureFlag";
@@ -48,7 +48,7 @@ async function checkRemoteBinaryFloor(dir: string, head: string): Promise<void> 
         if (!(await git.listFiles({ fs, dir, ref: head })).includes("metadata.json")) { return; }
         throw error;
     }
-    if (!binaryAllowsSync(JSON.parse(blob.toString("utf8").replace(/^\uFEFF/, "")), false)) {
+    if (!binaryAllowsSync(JSON.parse(blob.toString("utf8").replace(/^\uFEFF/, "")), false, await readLocalBinaryMetadata(dir))) {
         throw new Error("Sync paused: update the Codex application to meet the remote project requirement.");
     }
 }

@@ -93,7 +93,7 @@ function fixture({
         AbortController,
         console,
         require: (id) =>
-            id.includes("binaryVersionGate") ? { binaryAllowsSync: () => meetsBinaryFloor } :
+            id.includes("binaryVersionGate") ? { readLocalBinaryMetadata: async () => ({}), declaredBinaryProblem: () => meetsBinaryFloor ? undefined : "A newer version of Codex is required." } :
             id.includes("pinDecisions") ? loadDecisions() : id === "vscode"
                 ? host
                 : id.includes("dugiteGit")
@@ -311,7 +311,7 @@ test("timestamp-only unpins do not bypass normal sync version requirements", asy
     let checked;
     const context = { exports: {}, console, Set, activePins: decisions.activePins,
         getPinPolicy: async () => policy,
-        localBinaryAllowsSync: async () => true,
+        readLocalBinaryMetadata: async () => ({}),
         binaryAllowsSync: () => true,
         vscode: { workspace: { workspaceFolders: [{ uri: { fsPath: "/project" } }] }, commands: { executeCommand: async () => policy } },
         checkAndUpdateMetadataVersions: async ids => { checked = Array.from(ids); return { canSync: true }; },
@@ -347,7 +347,7 @@ test("post-fast-forward persistence retains unpins and skips other workspaces", 
     assert.equal(writes, 1);
 });
 
-test("manual pinned sync repeats the update action through 13184, allowing 13185 and timestamp-only removals", () => {
+test("manual pinned sync repeats the update action through 13184, allowing 13185 and timestamp-only removals", async () => {
     let version = "1.108.13184";
     const prompts = [];
     const host = {
@@ -366,12 +366,12 @@ test("manual pinned sync repeats the update action through 13184, allowing 13185
         }).outputText, context);
         return context.exports;
     }
-    const { binaryAllowsSync } = loadGateModule("binaryVersionGate");
+    const { binaryAllowsSync, declaredBinaryProblem, showBinaryRecoveryNotice } = loadGateModule("binaryVersionGate");
     const metadata = { meta: { pinnedExtensions: { editor: { version: "0.32.0", url: "https://example.com/editor.vsix" } } } };
     assert.equal(binaryAllowsSync(metadata, true), false);
     assert.equal(binaryAllowsSync(metadata, true), false);
     assert.equal(binaryAllowsSync(metadata, false), false);
-    assert.equal(binaryAllowsSync(metadata, false, false), true);
+    assert.equal(binaryAllowsSync(metadata, false, {}), false);
     assert.equal(binaryAllowsSync({ meta: { pinnedExtensions: { editor: { timestamp: 20 } } } }, true), true);
     version = "1.108.13185";
     assert.equal(binaryAllowsSync(metadata, true), true);
@@ -380,6 +380,48 @@ test("manual pinned sync repeats the update action through 13184, allowing 13185
     assert.match(prompts[0][0], /A newer version of Codex is required/);
     assert.doesNotMatch(prompts[0][0], /1\.108\./);
     assert.match(prompts[0][0], /book with a pushpin/);
-    assert.equal(binaryAllowsSync({ meta: { requiredBinary: { codexBinary: "1.108.99999" } } }, true), false);
-    assert.doesNotMatch(prompts[2][0], /pushpin|1\.108\./);
+    const high = { meta: { requiredBinary: { codexBinary: "1.108.99999" }, pinnedExtensions: { editor: { timestamp: 30 } } } };
+    assert.equal(binaryAllowsSync(high, true), true);
+    assert.equal(binaryAllowsSync(high, false, metadata), false);
+    assert.equal(binaryAllowsSync(metadata, false, high), false);
+    // Exercise both sides independently: never-pinned, active, and explicitly removed.
+    const states = [undefined, metadata.meta.pinnedExtensions, { editor: { timestamp: 30 } }];
+    const floors = [undefined, "1.108.13185", "1.108.18127", "invalid"];
+    for (const running of ["1.108.13184", "1.108.13185", "1.108.18127", undefined]) {
+        version = running;
+        for (const local of states) for (const remote of states) {
+            for (const left of floors) for (const right of floors) {
+                const side = (pins, floor) => ({ meta: { pinnedExtensions: pins,
+                    requiredBinary: floor === undefined ? undefined : { codexBinary: floor } } });
+                const reason = declaredBinaryProblem(side(local, left), side(remote, right));
+                let expected;
+                if ([local, remote].includes(metadata.meta.pinnedExtensions)) {
+                    const invalid = [left, right].includes("invalid");
+                    if (!running) expected = invalid ? /running Codex app version or the required/ : /running Codex app version/;
+                    else if (invalid) expected = /required Codex version from project metadata/;
+                    else if (running === "1.108.13184" || (running === "1.108.13185" && [left, right].includes("1.108.18127"))) expected = /newer version/;
+                }
+                if (expected) assert.match(reason, expected);
+                else assert.equal(reason, undefined);
+            }
+        }
+    }
+    version = "1.108.13185";
+    const actions = [];
+    host.commands = { executeCommand: id => actions.push(id) };
+    host.window.showWarningMessage = (...args) => { prompts.push(args); return Promise.resolve(args[1]); };
+    async function checkRecovery(required, expected, action) {
+        const problem = declaredBinaryProblem({ meta: { requiredBinary: { codexBinary: required } } }, metadata);
+        assert.equal(showBinaryRecoveryNotice("Discovery: Error: " + problem), true);
+        await Promise.resolve();
+        assert.match(prompts.at(-1)[0], expected);
+        assert.equal(prompts.at(-1)[1], action);
+    }
+    await checkRecovery("1.108.18127", /newer version/, "Check for Updates");
+    await checkRecovery("invalid", /required Codex version from project metadata/);
+    version = undefined;
+    await checkRecovery("1.108.18127", /running Codex app version/);
+    await checkRecovery(undefined, /running Codex app version or the required version/);
+    assert.deepEqual(actions, ["update.checkForUpdate"]);
+    assert.equal(showBinaryRecoveryNotice("Discovery: Error: unrelated"), false);
 });
