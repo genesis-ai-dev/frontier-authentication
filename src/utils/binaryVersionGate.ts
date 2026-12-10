@@ -30,18 +30,14 @@ function hasPins(metadata: Metadata): boolean {
 export function declaredBinaryProblem(metadata: Metadata, other: Metadata = {}): string | undefined {
     if (!hasPins(metadata) && !hasPins(other)) { return undefined; }
     const running = runningCodexVersion();
-    for (const declared of [metadata.meta?.requiredBinary, other.meta?.requiredBinary]) {
-        if (declared === undefined) { continue; }
-        const required = declared?.codexBinary;
-        const comparison = compareBinaryVersions(running, required);
-        if (comparison === undefined) {
-            if (compareBinaryVersions(running, running) !== undefined) { return unknownRequired; }
-            return compareBinaryVersions(required, required) === undefined ? unknownBoth : unknownRunning;
-        }
-        if (comparison < 0) { return behind; }
-    }
-    const minimum = compareBinaryVersions(running, minimumPinnedBinary);
-    return minimum === undefined ? unknownRunning : minimum < 0 ? behind : undefined;
+    const requiredVersions = [metadata.meta?.requiredBinary, other.meta?.requiredBinary]
+        .filter(declared => declared !== undefined)
+        .map(declared => declared?.codexBinary);
+    const invalidFloor = requiredVersions.some(version => compareBinaryVersions(version, version) === undefined);
+    if (compareBinaryVersions(running, running) === undefined) { return invalidFloor ? unknownBoth : unknownRunning; }
+    if (invalidFloor) { return unknownRequired; }
+    return [minimumPinnedBinary, ...requiredVersions].some(required => compareBinaryVersions(running, required)! < 0)
+        ? behind : undefined;
 }
 
 // The released binary carries discovery failures as text through the recovery status.

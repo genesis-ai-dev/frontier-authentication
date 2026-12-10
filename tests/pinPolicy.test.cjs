@@ -384,6 +384,29 @@ test("manual pinned sync repeats the update action through 13184, allowing 13185
     assert.equal(binaryAllowsSync(high, true), true);
     assert.equal(binaryAllowsSync(high, false, metadata), false);
     assert.equal(binaryAllowsSync(metadata, false, high), false);
+    // Exercise both sides independently: never-pinned, active, and explicitly removed.
+    const states = [undefined, metadata.meta.pinnedExtensions, { editor: { timestamp: 30 } }];
+    const floors = [undefined, "1.108.13185", "1.108.18127", "invalid"];
+    for (const running of ["1.108.13184", "1.108.13185", "1.108.18127", undefined]) {
+        version = running;
+        for (const local of states) for (const remote of states) {
+            for (const left of floors) for (const right of floors) {
+                const side = (pins, floor) => ({ meta: { pinnedExtensions: pins,
+                    requiredBinary: floor === undefined ? undefined : { codexBinary: floor } } });
+                const reason = declaredBinaryProblem(side(local, left), side(remote, right));
+                let expected;
+                if ([local, remote].includes(metadata.meta.pinnedExtensions)) {
+                    const invalid = [left, right].includes("invalid");
+                    if (!running) expected = invalid ? /running Codex app version or the required/ : /running Codex app version/;
+                    else if (invalid) expected = /required Codex version from project metadata/;
+                    else if (running === "1.108.13184" || (running === "1.108.13185" && [left, right].includes("1.108.18127"))) expected = /newer version/;
+                }
+                if (expected) assert.match(reason, expected);
+                else assert.equal(reason, undefined);
+            }
+        }
+    }
+    version = "1.108.13185";
     const actions = [];
     host.commands = { executeCommand: id => actions.push(id) };
     host.window.showWarningMessage = (...args) => { prompts.push(args); return Promise.resolve(args[1]); };
