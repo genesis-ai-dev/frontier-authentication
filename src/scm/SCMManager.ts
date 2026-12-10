@@ -1,4 +1,4 @@
-import { binaryAllowsSync } from "../utils/binaryVersionGate";
+import { readLocalBinaryMetadata, binaryAllowsSync } from "../utils/binaryVersionGate";
 import { activePins } from "../utils/pinDecisions";
 import { getPinPolicy, persistAcceptedPins, discoverRemotePins, type DiscoveryResult } from "../utils/pinPolicy";
 import { EXTENSION_PIN_POLICY } from "../utils/extensionPinFeatureFlag";
@@ -642,7 +642,7 @@ export class SCMManager {
                                 };
                             };
 
-                            if (!binaryAllowsSync(remoteMetadata, isManualSync)) { return { hasConflicts: false, blocked: true }; }
+                            if (!binaryAllowsSync(remoteMetadata, isManualSync, await readLocalBinaryMetadata(workspacePath))) { return { hasConflicts: false, blocked: true }; }
                             if (pinTicket) {
                                 if (currentBranch !== pinBranch || (await dugiteGit.listRemotes(workspacePath)).find(remote => remote.remote === "origin")?.url !== pinOrigin) { return { hasConflicts: false, blocked: true }; }
                                 if (!remoteMetadata || typeof remoteMetadata !== "object" || Array.isArray(remoteMetadata) || (remoteMetadata.meta !== undefined && (!remoteMetadata.meta || typeof remoteMetadata.meta !== "object" || Array.isArray(remoteMetadata.meta)))) { throw new Error("Invalid remote metadata"); }

@@ -21,15 +21,27 @@ const unknownBoth = "Could not read the running Codex app version or the require
 
 type Metadata = { meta?: { requiredBinary?: { codexBinary?: string }; pinnedExtensions?: unknown } };
 
-export function declaredBinaryProblem(metadata: Metadata): string | undefined {
-    const declared = metadata.meta?.requiredBinary;
-    if (declared === undefined) { return undefined; }
+function hasPins(metadata: Metadata): boolean {
+    const pins = metadata.meta?.pinnedExtensions;
+    return !!pins && typeof pins === "object" && Object.values(pins).some(pin =>
+        typeof pin?.version === "string" && pin.version.trim() && typeof pin.url === "string" && pin.url.trim());
+}
+
+export function declaredBinaryProblem(metadata: Metadata, other: Metadata = {}): string | undefined {
+    if (!hasPins(metadata) && !hasPins(other)) { return undefined; }
     const running = runningCodexVersion();
-    const required = declared?.codexBinary;
-    const comparison = compareBinaryVersions(running, required);
-    if (comparison !== undefined) { return comparison < 0 ? behind : undefined; }
-    if (compareBinaryVersions(running, running) !== undefined) { return unknownRequired; }
-    return compareBinaryVersions(required, required) === undefined ? unknownBoth : unknownRunning;
+    for (const declared of [metadata.meta?.requiredBinary, other.meta?.requiredBinary]) {
+        if (declared === undefined) { continue; }
+        const required = declared?.codexBinary;
+        const comparison = compareBinaryVersions(running, required);
+        if (comparison === undefined) {
+            if (compareBinaryVersions(running, running) !== undefined) { return unknownRequired; }
+            return compareBinaryVersions(required, required) === undefined ? unknownBoth : unknownRunning;
+        }
+        if (comparison < 0) { return behind; }
+    }
+    const minimum = compareBinaryVersions(running, minimumPinnedBinary);
+    return minimum === undefined ? unknownRunning : minimum < 0 ? behind : undefined;
 }
 
 // The released binary carries discovery failures as text through the recovery status.
@@ -46,19 +58,15 @@ function showBinaryNotice(message: string, offerUpdate: boolean): void {
     });
 }
 
-export function binaryAllowsSync(metadata: Metadata, manual: boolean, checkPins = true): boolean {
-    const pins = metadata.meta?.pinnedExtensions;
-    const pinned = checkPins && pins && typeof pins === "object" && Object.values(pins).some(pin =>
-        typeof pin?.version === "string" && pin.version.length > 0 && typeof pin.url === "string" && pin.url.length > 0);
-    const problem = declaredBinaryProblem(metadata) ??
-        (pinned && (compareBinaryVersions(runningCodexVersion(), minimumPinnedBinary) ?? 0) < 0 ? behind : undefined);
-    if (!problem) { return true; }
+export function binaryAllowsSync(metadata: Metadata, manual: boolean, other: Metadata = {}): boolean {
+    const problem = declaredBinaryProblem(metadata, other);
+    if (!problem) { clearBinaryUpdateNotice(); return true; }
     if (problem !== behind) {
         clearBinaryUpdateNotice();
         if (manual) { showBinaryNotice(problem, false); }
         return false;
     }
-    const menu = pinned ? "Manage menu (book with a pushpin in a pinned profile)" : "Manage menu (gear icon)";
+    const menu = "Manage menu (book with a pushpin in a pinned profile)";
     const message = `Sync paused. A newer version of Codex is required. Open the lower-left ${menu} and choose the update action shown.`;
     notice ??= vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
     notice.text = "$(cloud-download) Update Codex";
@@ -76,12 +84,16 @@ export function clearBinaryUpdateNotice(): void {
     notice = undefined;
 }
 
-export async function localBinaryAllowsSync(dir: string, manual: boolean): Promise<boolean> {
+export async function readLocalBinaryMetadata(dir: string): Promise<Metadata> {
     try {
         const text = await fs.promises.readFile(path.join(dir, "metadata.json"), "utf8");
-        return binaryAllowsSync(JSON.parse(text.replace(/^\uFEFF/, "")), manual);
+        return JSON.parse(text.replace(/^\uFEFF/, ""));
     } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") { return true; }
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") { return {}; }
         throw error;
     }
+}
+
+export async function localBinaryAllowsSync(dir: string, manual: boolean): Promise<boolean> {
+    return binaryAllowsSync(await readLocalBinaryMetadata(dir), manual);
 }

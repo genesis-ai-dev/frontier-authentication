@@ -1,4 +1,4 @@
-import { binaryAllowsSync, localBinaryAllowsSync, showBinaryRecoveryNotice } from "./binaryVersionGate";
+import { binaryAllowsSync, readLocalBinaryMetadata, showBinaryRecoveryNotice } from "./binaryVersionGate";
 import { activePins } from "./pinDecisions";
 import { getPinPolicy } from "./pinPolicy";
 import { clearCurrentProjectPins } from "./extensionPins";
@@ -488,7 +488,8 @@ export async function checkMetadataVersionsForSync(
     isManualSync: boolean = false
 ): Promise<boolean> {
     const folder = vscode.workspace.workspaceFolders?.[0];
-    if (folder && !await localBinaryAllowsSync(folder.uri.fsPath, isManualSync)) { return false; }
+    const local = folder ? await readLocalBinaryMetadata(folder.uri.fsPath) : {};
+    if (!binaryAllowsSync(local, isManualSync)) { return false; }
     let pinnedIds = new Set<string>();
     const policy = await getPinPolicy();
     if (policy) {
@@ -504,7 +505,11 @@ export async function checkMetadataVersionsForSync(
             }
         }
         const current = await vscode.commands.executeCommand<import("./pinPolicy").PinStatus>("codex.conductor.reconcilePinPolicy");
-        if (current?.mode === "enforce" && !binaryAllowsSync({ meta: { pinnedExtensions: current.remote?.pins ?? current.pins } }, isManualSync)) { return false; }
+        if (current?.mode === "enforce") {
+            for (const pins of [current.pins, current.remote?.pins]) {
+                if (!binaryAllowsSync(local, isManualSync, { meta: { pinnedExtensions: pins } })) { return false; }
+            }
+        }
         if (current?.phase !== "ready") {
             if (isManualSync) { void vscode.window.showWarningMessage(`Sync paused: ${current?.error ?? "project extension recovery is pending"}`); }
             return false;

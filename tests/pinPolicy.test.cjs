@@ -93,7 +93,7 @@ function fixture({
         AbortController,
         console,
         require: (id) =>
-            id.includes("binaryVersionGate") ? { declaredBinaryProblem: () => meetsBinaryFloor ? undefined : "A newer version of Codex is required." } :
+            id.includes("binaryVersionGate") ? { readLocalBinaryMetadata: async () => ({}), declaredBinaryProblem: () => meetsBinaryFloor ? undefined : "A newer version of Codex is required." } :
             id.includes("pinDecisions") ? loadDecisions() : id === "vscode"
                 ? host
                 : id.includes("dugiteGit")
@@ -311,7 +311,7 @@ test("timestamp-only unpins do not bypass normal sync version requirements", asy
     let checked;
     const context = { exports: {}, console, Set, activePins: decisions.activePins,
         getPinPolicy: async () => policy,
-        localBinaryAllowsSync: async () => true,
+        readLocalBinaryMetadata: async () => ({}),
         binaryAllowsSync: () => true,
         vscode: { workspace: { workspaceFolders: [{ uri: { fsPath: "/project" } }] }, commands: { executeCommand: async () => policy } },
         checkAndUpdateMetadataVersions: async ids => { checked = Array.from(ids); return { canSync: true }; },
@@ -371,7 +371,7 @@ test("manual pinned sync repeats the update action through 13184, allowing 13185
     assert.equal(binaryAllowsSync(metadata, true), false);
     assert.equal(binaryAllowsSync(metadata, true), false);
     assert.equal(binaryAllowsSync(metadata, false), false);
-    assert.equal(binaryAllowsSync(metadata, false, false), true);
+    assert.equal(binaryAllowsSync(metadata, false, {}), false);
     assert.equal(binaryAllowsSync({ meta: { pinnedExtensions: { editor: { timestamp: 20 } } } }, true), true);
     version = "1.108.13185";
     assert.equal(binaryAllowsSync(metadata, true), true);
@@ -380,13 +380,15 @@ test("manual pinned sync repeats the update action through 13184, allowing 13185
     assert.match(prompts[0][0], /A newer version of Codex is required/);
     assert.doesNotMatch(prompts[0][0], /1\.108\./);
     assert.match(prompts[0][0], /book with a pushpin/);
-    assert.equal(binaryAllowsSync({ meta: { requiredBinary: { codexBinary: "1.108.99999" } } }, true), false);
-    assert.doesNotMatch(prompts[2][0], /pushpin|1\.108\./);
+    const high = { meta: { requiredBinary: { codexBinary: "1.108.99999" }, pinnedExtensions: { editor: { timestamp: 30 } } } };
+    assert.equal(binaryAllowsSync(high, true), true);
+    assert.equal(binaryAllowsSync(high, false, metadata), false);
+    assert.equal(binaryAllowsSync(metadata, false, high), false);
     const actions = [];
     host.commands = { executeCommand: id => actions.push(id) };
     host.window.showWarningMessage = (...args) => { prompts.push(args); return Promise.resolve(args[1]); };
     async function checkRecovery(required, expected, action) {
-        const problem = declaredBinaryProblem({ meta: { requiredBinary: { codexBinary: required } } });
+        const problem = declaredBinaryProblem({ meta: { requiredBinary: { codexBinary: required } } }, metadata);
         assert.equal(showBinaryRecoveryNotice("Discovery: Error: " + problem), true);
         await Promise.resolve();
         assert.match(prompts.at(-1)[0], expected);
