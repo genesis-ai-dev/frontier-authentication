@@ -1,3 +1,4 @@
+import { showBinaryRecoveryNotice } from "./utils/binaryVersionGate";
 // The module 'vscode' contains the VS Code extensibility API
 // Import the module and reference it with the alias vscode in your code below
 import * as vscode from "vscode";
@@ -216,6 +217,7 @@ export async function activate(context: vscode.ExtensionContext) {
     authenticationProvider = new FrontierAuthProvider(context, API_ENDPOINT, stateManager);
     const { GitLabService: StartupGitLabService } = await import("./gitlab/GitLabService");
     const startupGitLabService = new StartupGitLabService(authenticationProvider);
+    context.subscriptions.push(vscode.commands.registerCommand("frontier.showBinaryRecoveryNotice", showBinaryRecoveryNotice));
     // Complete native startup discovery independently of Editor activation and sync gates.
     // Do not reconcile from inside discovery: the binary is waiting for this result.
     void (async () => {
